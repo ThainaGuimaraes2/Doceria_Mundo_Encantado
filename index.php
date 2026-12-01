@@ -492,7 +492,7 @@ body {
         gap: 10px;
         flex-wrap: wrap;
     }
-
+}
     .produto-card img,
     .produto-sem-imagem {
         flex-basis: 85px;
@@ -507,7 +507,51 @@ body {
     .cardapio-formulario {
         padding: 20px 16px;
     }
+
+    .botoes-acesso {
+    display: flex;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 20px;
 }
+
+.botao-entrar,
+.botao-cadastrar {
+    display: inline-block;
+    min-width: 120px;
+    padding: 12px 24px;
+    border-radius: 8px;
+    text-align: center;
+    text-decoration: none;
+    font-family: Georgia, serif;
+    font-weight: bold;
+    transition: 0.3s;
+    box-sizing: border-box;
+}
+
+.botao-entrar {
+    background-color: #76545a;
+    color: white;
+    border: 1px solid #76545a;
+}
+
+.botao-cadastrar {
+    background-color: white;
+    color: #76545a;
+    border: 1px solid #76545a;
+}
+
+.botao-entrar:hover {
+    background-color: #62434a;
+    color: white;
+}
+
+.botao-cadastrar:hover {
+    background-color: #76545a;
+    color: white;
+}
+
 </style>
 
 <!-- APRESENTAÇÃO -->
@@ -667,9 +711,15 @@ body {
                     ou criar um cadastro.
                 </p>
 
-                <a href="login.php" style="color:#76545a;font-weight:bold;">
-                    Entrar / Fazer cadastro
-                </a>
+                <div class="botoes-acesso">
+    <a href="login.php" class="botao-entrar">
+        Entrar
+    </a>
+
+    <a href="cadastro.php" class="botao-cadastrar">
+        Cadastrar
+    </a>
+</div>
 
             </section>
 

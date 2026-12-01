@@ -8,6 +8,23 @@ if (!isset($_SESSION['tipo']) || !in_array($_SESSION['tipo'], ['funcionario', 'f
 
 require_once './config/database.php';
 
+// Mantém a estrutura compatível com o controle de estoque do gestor.
+$colunasIngredientes = $pdo->query('SHOW COLUMNS FROM ingredientes')->fetchAll(PDO::FETCH_ASSOC);
+foreach ($colunasIngredientes as $coluna) {
+    if ($coluna['Field'] === 'data_validade' && strtoupper($coluna['Null']) === 'NO') {
+        $pdo->exec('ALTER TABLE ingredientes MODIFY data_validade DATE NULL');
+        break;
+    }
+}
+$colunasEstoque = $pdo->query('SHOW COLUMNS FROM gestor_ingredientes')->fetchAll(PDO::FETCH_COLUMN);
+if (!in_array('data_validade', $colunasEstoque, true)) {
+    $pdo->exec('ALTER TABLE gestor_ingredientes ADD COLUMN data_validade DATE NULL AFTER unidade');
+}
+$pdo->exec("INSERT INTO ingredientes (nome, data_validade)
+    SELECT gi.nome, NULL FROM gestor_ingredientes gi
+    LEFT JOIN ingredientes i ON LOWER(TRIM(i.nome)) = LOWER(TRIM(gi.nome))
+    WHERE i.id_ingredientes IS NULL");
+
 function h($valor): string {
     return htmlspecialchars((string)$valor, ENT_QUOTES, 'UTF-8');
 }
@@ -67,9 +84,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     throw new RuntimeException('Informe um nome e uma data de validade válidos.');
                 }
 
+                $buscaNome = $pdo->prepare('SELECT nome FROM ingredientes WHERE id_ingredientes = :id');
+                $buscaNome->execute([':id' => $idIngrediente]);
+                $nomeAntigo = $buscaNome->fetchColumn();
+                if ($nomeAntigo === false) throw new RuntimeException('Ingrediente não encontrado.');
+
+                $pdo->beginTransaction();
                 $stmt = $pdo->prepare('UPDATE ingredientes SET nome = :nome, data_validade = :validade WHERE id_ingredientes = :id');
                 $stmt->execute([':nome' => $nome, ':validade' => $validade, ':id' => $idIngrediente]);
-                $mensagem = 'Ingrediente atualizado com sucesso.';
+                $estoque = $pdo->prepare('UPDATE gestor_ingredientes SET nome = :nome, data_validade = :validade WHERE LOWER(TRIM(nome)) = LOWER(TRIM(:antigo))');
+                $estoque->execute([':nome' => $nome, ':validade' => $validade, ':antigo' => $nomeAntigo]);
+                $pdo->commit();
+                $mensagem = 'Ingrediente e validade atualizados com sucesso.';
 
             } elseif ($acao === 'excluir_ingrediente') {
                 $idIngrediente = filter_input(INPUT_POST, 'id_ingredientes', FILTER_VALIDATE_INT);
@@ -172,9 +198,12 @@ $resumo = $pdo->query(
 )->fetch(PDO::FETCH_ASSOC);
 
 $ingredientes = $pdo->query(
-    "SELECT id_ingredientes, nome, data_validade
-     FROM ingredientes
-     ORDER BY data_validade ASC, nome ASC"
+    "SELECT i.id_ingredientes, i.nome, i.data_validade,
+            gi.quantidade AS quantidade_estoque, gi.unidade AS unidade_estoque
+     FROM ingredientes i
+     LEFT JOIN gestor_ingredientes gi
+       ON LOWER(TRIM(gi.nome)) = LOWER(TRIM(i.nome))
+     ORDER BY (i.data_validade IS NULL) ASC, i.data_validade ASC, i.nome ASC"
 )->fetchAll(PDO::FETCH_ASSOC);
 
 $hoje = new DateTimeImmutable('today');
@@ -310,12 +339,17 @@ button.excluir{background:#a94442}.validade{display:inline-block;margin:5px 0 8p
             <?php foreach ($ingredientes as $i): ?>
                 <?php
                     try {
-                        $dataValidade = new DateTimeImmutable($i['data_validade']);
-                        $dias = (int)$hoje->diff($dataValidade)->format('%r%a');
-                        if ($dias < 0) { $classeValidade = 'vencida'; $textoValidade = 'Vencido há ' . abs($dias) . ' dia(s)'; }
-                        elseif ($dias <= 7) { $classeValidade = 'proxima'; $textoValidade = 'Vence em ' . $dias . ' dia(s)'; }
-                        elseif ($dias <= 30) { $classeValidade = 'atencao'; $textoValidade = 'Atenção: vence em ' . $dias . ' dia(s)'; }
-                        else { $classeValidade = 'ok'; $textoValidade = 'Dentro do prazo'; }
+                        if (empty($i['data_validade'])) {
+                            $classeValidade = 'atencao';
+                            $textoValidade = 'Validade não informada';
+                        } else {
+                            $dataValidade = new DateTimeImmutable($i['data_validade']);
+                            $dias = (int)$hoje->diff($dataValidade)->format('%r%a');
+                            if ($dias < 0) { $classeValidade = 'vencida'; $textoValidade = 'Vencido há ' . abs($dias) . ' dia(s)'; }
+                            elseif ($dias <= 7) { $classeValidade = 'proxima'; $textoValidade = 'Vence em ' . $dias . ' dia(s)'; }
+                            elseif ($dias <= 30) { $classeValidade = 'atencao'; $textoValidade = 'Atenção: vence em ' . $dias . ' dia(s)'; }
+                            else { $classeValidade = 'ok'; $textoValidade = 'Dentro do prazo'; }
+                        }
                     } catch (Throwable $e) {
                         $classeValidade = 'atencao'; $textoValidade = 'Data inválida';
                     }
@@ -323,7 +357,12 @@ button.excluir{background:#a94442}.validade{display:inline-block;margin:5px 0 8p
                 <article class="ingrediente">
                     <strong><?= h($i['nome']) ?></strong>
                     <span class="validade <?= h($classeValidade) ?>"><?= h($textoValidade) ?></span><br>
-                    <span>Validade: <?= $i['data_validade'] ? date('d/m/Y', strtotime($i['data_validade'])) : 'Não informada' ?></span>
+                    <span>Validade: <?= !empty($i['data_validade']) ? date('d/m/Y', strtotime($i['data_validade'])) : 'Não informada' ?></span><br>
+                    <span><strong>Estoque:</strong>
+                        <?= $i['quantidade_estoque'] !== null
+                            ? h(rtrim(rtrim(number_format((float)$i['quantidade_estoque'], 3, ',', '.'), '0'), ',')) . ' ' . h($i['unidade_estoque'])
+                            : 'Sem quantidade registrada no estoque' ?>
+                    </span>
 
                     <form class="editar-form" method="post">
                         <input type="hidden" name="csrf" value="<?= h($_SESSION['csrf_funcionario']) ?>">

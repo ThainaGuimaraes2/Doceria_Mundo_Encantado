@@ -31,6 +31,7 @@ function db(): PDO {
 
     // Usa a tabela funcionarios já integrada ao login do sistema.
     // Adiciona a coluna Foto somente se ela ainda não existir.
+    
     $employeeColumns = $pdo->query('SHOW COLUMNS FROM funcionarios')->fetchAll(PDO::FETCH_COLUMN);
     if (!in_array('Foto', $employeeColumns, true)) {
         $pdo->exec('ALTER TABLE funcionarios ADD COLUMN Foto VARCHAR(255) NULL AFTER perfil');
@@ -44,6 +45,29 @@ function db(): PDO {
         criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         UNIQUE KEY uq_ingrediente_nome_unidade (nome, unidade)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    // A validade passa a ser armazenada também no controle de estoque.
+    $stockColumns = $pdo->query('SHOW COLUMNS FROM gestor_ingredientes')->fetchAll(PDO::FETCH_COLUMN);
+    if (!in_array('data_validade', $stockColumns, true)) {
+        $pdo->exec('ALTER TABLE gestor_ingredientes ADD COLUMN data_validade DATE NULL AFTER unidade');
+    }
+
+    // Ingredientes antigos podem ficar sem validade até que ela seja informada.
+    $ingredientColumns = $pdo->query('SHOW COLUMNS FROM ingredientes')->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($ingredientColumns as $column) {
+        if ($column['Field'] === 'data_validade' && strtoupper($column['Null']) === 'NO') {
+            $pdo->exec('ALTER TABLE ingredientes MODIFY data_validade DATE NULL');
+            break;
+        }
+    }
+
+    // Importa ingredientes de estoque já existentes para a tabela usada pelas receitas.
+    // A validade fica NULL para não inventar uma data; ela poderá ser preenchida na edição.
+    $pdo->exec("INSERT INTO ingredientes (nome, data_validade)
+        SELECT gi.nome, NULL
+        FROM gestor_ingredientes gi
+        LEFT JOIN ingredientes i ON LOWER(TRIM(i.nome)) = LOWER(TRIM(gi.nome))
+        WHERE i.id_ingredientes IS NULL");
 
     return $pdo;
 }
@@ -237,22 +261,46 @@ if ($pdo && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $nome = trim((string)($_POST['nome_ingrediente'] ?? ''));
             $quantidadeRaw = str_replace(',', '.', trim((string)($_POST['quantidade'] ?? '')));
             $unidade = trim((string)($_POST['unidade'] ?? ''));
+            $validade = trim((string)($_POST['data_validade'] ?? ''));
+            $dataValida = DateTime::createFromFormat('!Y-m-d', $validade);
 
             if ($nome === '' || $unidade === '' || $quantidadeRaw === '' || !is_numeric($quantidadeRaw)) {
                 throw new RuntimeException('Informe nome, quantidade numérica e unidade do ingrediente.');
             }
+            if (!$dataValida || $dataValida->format('Y-m-d') !== $validade) {
+                throw new RuntimeException('Informe uma data de validade válida.');
+            }
             $quantidade = (float)$quantidadeRaw;
             if ($quantidade < 0) throw new RuntimeException('A quantidade não pode ser negativa.');
 
+            $pdo->beginTransaction();
             if ($id > 0) {
-                $stmt = $pdo->prepare('UPDATE gestor_ingredientes SET nome=?, quantidade=?, unidade=? WHERE id=?');
-                $stmt->execute([$nome, $quantidade, $unidade, $id]);
-                redirectWith('Ingrediente atualizado com sucesso.');
+                $buscaAntigo = $pdo->prepare('SELECT nome FROM gestor_ingredientes WHERE id=?');
+                $buscaAntigo->execute([$id]);
+                $antigo = $buscaAntigo->fetchColumn();
+                if ($antigo === false) throw new RuntimeException('Ingrediente não encontrado.');
+
+                $stmt = $pdo->prepare('UPDATE gestor_ingredientes SET nome=?, quantidade=?, unidade=?, data_validade=? WHERE id=?');
+                $stmt->execute([$nome, $quantidade, $unidade, $validade, $id]);
             } else {
-                $stmt = $pdo->prepare('INSERT INTO gestor_ingredientes (nome,quantidade,unidade) VALUES (?,?,?)');
-                $stmt->execute([$nome, $quantidade, $unidade]);
-                redirectWith('Ingrediente cadastrado com sucesso.');
+                $stmt = $pdo->prepare('INSERT INTO gestor_ingredientes (nome, quantidade, unidade, data_validade) VALUES (?, ?, ?, ?)');
+                $stmt->execute([$nome, $quantidade, $unidade, $validade]);
+                $antigo = null;
             }
+
+            // A tabela ingredientes é a referência utilizada por receita/unidades.
+            $buscaMaster = $pdo->prepare('SELECT id_ingredientes FROM ingredientes WHERE LOWER(TRIM(nome)) = LOWER(TRIM(?)) LIMIT 1');
+            $buscaMaster->execute([$nome]);
+            $idMaster = $buscaMaster->fetchColumn();
+            if ($idMaster) {
+                $atualizaMaster = $pdo->prepare('UPDATE ingredientes SET data_validade=? WHERE id_ingredientes=?');
+                $atualizaMaster->execute([$validade, $idMaster]);
+            } else {
+                $insereMaster = $pdo->prepare('INSERT INTO ingredientes (nome, data_validade) VALUES (?, ?)');
+                $insereMaster->execute([$nome, $validade]);
+            }
+            $pdo->commit();
+            redirectWith($id > 0 ? 'Ingrediente atualizado e sincronizado com receitas e estoque.' : 'Ingrediente cadastrado no estoque e disponibilizado para receitas.');
         }
 
         if ($action === 'delete_ingredient') {
@@ -260,7 +308,7 @@ if ($pdo && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $stmt = $pdo->prepare('DELETE FROM gestor_ingredientes WHERE id=?');
             $stmt->execute([$id]);
             if ($stmt->rowCount() === 0) throw new RuntimeException('Ingrediente não encontrado.');
-            redirectWith('Ingrediente excluído. Atenção: esta tabela independente não atualiza automaticamente receitas de outras tabelas.');
+            redirectWith('Ingrediente removido do estoque. O cadastro-base foi mantido para preservar receitas existentes.');
         }
 
 
@@ -783,6 +831,9 @@ td { font-size: 14px; }
                         <option value="caixa">Caixa</option>
                     </select>
 
+                    <label for="data-validade-estoque">Data de validade *</label>
+                    <input id="data-validade-estoque" name="data_validade" type="date" required>
+
                     <div class="actions">
                         <button type="submit">Salvar ingrediente</button>
                         <button class="secondary" type="button" onclick="resetIngredientForm()">Limpar</button>
@@ -797,12 +848,13 @@ td { font-size: 14px; }
                 <?php else: ?>
                 <div class="table-wrap">
                     <table>
-                        <thead><tr><th>Ingrediente</th><th>Estoque</th><th>Ações</th></tr></thead>
+                        <thead><tr><th>Ingrediente</th><th>Estoque</th><th>Validade</th><th>Ações</th></tr></thead>
                         <tbody>
                         <?php foreach ($ingredients as $ingredient): ?>
                             <tr>
                                 <td><strong><?= h($ingredient['nome']) ?></strong></td>
                                 <td><?= h(rtrim(rtrim(number_format((float)$ingredient['quantidade'], 3, ',', '.'), '0'), ',')) ?> <?= h($ingredient['unidade']) ?></td>
+                                <td><?= !empty($ingredient['data_validade']) ? date('d/m/Y', strtotime($ingredient['data_validade'])) : 'Não informada' ?></td>
                                 <td>
                                     <div class="actions">
                                         <button type="button" class="secondary"
@@ -810,7 +862,8 @@ td { font-size: 14px; }
                                                 'id' => $ingredient['id'],
                                                 'nome' => $ingredient['nome'],
                                                 'quantidade' => $ingredient['quantidade'],
-                                                'unidade' => $ingredient['unidade']
+                                                'unidade' => $ingredient['unidade'],
+                                                'data_validade' => $ingredient['data_validade'] ?? ''
                                             ], JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>)'>Editar</button>
                                         <form class="small-form" method="post" onsubmit="return confirm('Excluir este ingrediente? Verifique antes se ele é usado em alguma receita.');">
                                             <input type="hidden" name="csrf" value="<?= h(csrfToken()) ?>">
@@ -873,6 +926,7 @@ function editIngredient(data) {
     document.getElementById('nome-ingrediente').value = data.nome || '';
     document.getElementById('quantidade').value = data.quantidade;
     document.getElementById('unidade').value = data.unidade || '';
+    document.getElementById('data-validade-estoque').value = data.data_validade || '';
     window.scrollTo({top: 0, behavior: 'smooth'});
 }
 function resetIngredientForm() {
