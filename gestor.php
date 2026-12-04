@@ -345,17 +345,53 @@ if ($pdo && $_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         if ($action === 'delete_product') {
+            // Exclusão permanente somente quando o produto não possui histórico relacionado.
             $id = (int)($_POST['id'] ?? 0);
-            $stmt = $pdo->prepare('SELECT imagem_url FROM produto WHERE id_produto=?');
-            $stmt->execute([$id]);
-            $product = $stmt->fetch();
-            if (!$product) throw new RuntimeException('Produto não encontrado.');
-            $check = $pdo->prepare('SELECT COUNT(*) FROM receita WHERE id_produto=?');
+            if ($id <= 0) throw new RuntimeException('Produto inválido.');
+
+            $check = $pdo->prepare('SELECT id_produto FROM produto WHERE id_produto = ?');
             $check->execute([$id]);
-            if ((int)$check->fetchColumn() > 0) throw new RuntimeException('Este produto possui receitas cadastradas. Exclua primeiro as receitas vinculadas.');
-            $pdo->prepare('DELETE FROM produto WHERE id_produto=?')->execute([$id]);
-            removeProductImage($product['imagem_url'] ?? null);
-            redirectWith('Produto excluído com sucesso.');
+            if (!$check->fetch()) throw new RuntimeException('Produto não encontrado.');
+
+            $references = [
+                'PEDIDOS' => 'SELECT COUNT(*) FROM PEDIDOS WHERE id_produto = ?',
+                'itens_pedido' => 'SELECT COUNT(*) FROM itens_pedido WHERE id_produto = ?',
+                'receita' => 'SELECT COUNT(*) FROM receita WHERE id_produto = ?',
+            ];
+
+            foreach ($references as $table => $sql) {
+                $count = $pdo->prepare($sql);
+                $count->execute([$id]);
+                if ((int)$count->fetchColumn() > 0) {
+                    throw new RuntimeException(
+                        'Este produto possui pedidos ou receitas vinculados. Para preservar o histórico, não é possível excluí-lo permanentemente. Use o botão de disponibilidade para ocultá-lo do cardápio.'
+                    );
+                }
+            }
+
+            $stmt = $pdo->prepare('DELETE FROM produto WHERE id_produto = ?');
+            $stmt->execute([$id]);
+            redirectWith('Produto excluído permanentemente.');
+        }
+
+        if ($action === 'set_product_availability') {
+            $id = (int)($_POST['id'] ?? 0);
+            $available = (int)($_POST['disponivel'] ?? -1);
+
+            if ($id <= 0 || !in_array($available, [0, 1], true)) {
+                throw new RuntimeException('Solicitação de disponibilidade inválida.');
+            }
+
+            $stmt = $pdo->prepare('UPDATE produto SET disponivel = ? WHERE id_produto = ?');
+            $stmt->execute([$available, $id]);
+
+            $check = $pdo->prepare('SELECT id_produto FROM produto WHERE id_produto = ?');
+            $check->execute([$id]);
+            if (!$check->fetch()) throw new RuntimeException('Produto não encontrado.');
+
+            redirectWith($available === 1
+                ? 'Produto marcado como disponível e exibido no cardápio.'
+                : 'Produto marcado como indisponível e ocultado do cardápio.');
         }
 
         if ($action === 'save_recipe') {
@@ -440,7 +476,7 @@ $realIngredients = [];
 if ($pdo) {
     $employees = $pdo->query('SELECT id_funcionarios, Nome, Email, CPF, perfil, Foto FROM funcionarios ORDER BY Nome')->fetchAll();
     $ingredients = $pdo->query('SELECT * FROM gestor_ingredientes ORDER BY nome')->fetchAll();
-    $products = $pdo->query('SELECT id_produto, nome, preco, imagem_url FROM produto ORDER BY nome')->fetchAll();
+    $products = $pdo->query('SELECT id_produto, nome, preco, imagem_url, disponivel FROM produto ORDER BY nome')->fetchAll();
     $recipes = $pdo->query('SELECT r.id_receita, r.id_produto, r.nome_receita, r.descricao, r.modo_preparo, p.nome AS produto_nome FROM receita r INNER JOIN produto p ON p.id_produto=r.id_produto ORDER BY p.nome, r.nome_receita')->fetchAll();
     $realIngredients = $pdo->query('SELECT id_ingredientes, nome FROM ingredientes ORDER BY nome')->fetchAll();
     $recipeUnits = $pdo->query('SELECT u.id_unidades, u.id_receita, u.id_ingredientes, u.quantidade, u.sigla_quantidade, i.nome AS ingrediente_nome FROM unidades u INNER JOIN ingredientes i ON i.id_ingredientes=u.id_ingredientes ORDER BY u.id_receita, u.id_unidades')->fetchAll();
@@ -704,7 +740,7 @@ td { font-size: 14px; }
             <div class="card">
                 <h2>Produtos cadastrados (<?= count($products) ?>)</h2>
                 <?php if (!$products): ?><div class="empty">Nenhum produto cadastrado.</div><?php else: ?>
-                <div class="table-wrap"><table><thead><tr><th>Produto</th><th>Preço</th><th>Ações</th></tr></thead><tbody>
+                <div class="table-wrap"><table><thead><tr><th>Produto</th><th>Preço</th><th>Situação</th><th>Ações</th></tr></thead><tbody>
                 <?php foreach ($products as $product): ?>
                     <tr>
                         <td><div class="person">
@@ -712,16 +748,33 @@ td { font-size: 14px; }
                             <strong><?= h($product['nome']) ?></strong>
                         </div></td>
                         <td>R$ <?= number_format((float)$product['preco'], 2, ',', '.') ?></td>
+                        <td><?= (int)$product['disponivel'] === 1 ? '<span style="color:#347344;font-weight:bold">Disponível</span>' : '<span style="color:#a34e55;font-weight:bold">Indisponível</span>' ?></td>
                         <td><div class="actions">
                             <button type="button" class="secondary" onclick='editProduct(<?= json_encode(['id'=>$product['id_produto'],'nome'=>$product['nome'],'preco'=>$product['preco']], JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT) ?>)'>Editar</button>
-                            <form class="small-form" method="post" onsubmit="return confirm('Excluir este produto? As receitas vinculadas precisam ser excluídas primeiro.');">
-                                <input type="hidden" name="csrf" value="<?= h(csrfToken()) ?>"><input type="hidden" name="action" value="delete_product"><input type="hidden" name="id" value="<?= (int)$product['id_produto'] ?>"><button class="danger" type="submit">Excluir</button>
+
+                            <form class="small-form" method="post" onsubmit="return confirm('Excluir permanentemente este produto? Se houver pedidos ou receitas vinculados, o sistema vai impedir a exclusão para preservar o histórico.');">
+                                <input type="hidden" name="csrf" value="<?= h(csrfToken()) ?>">
+                                <input type="hidden" name="action" value="delete_product">
+                                <input type="hidden" name="id" value="<?= (int)$product['id_produto'] ?>">
+                                <button class="danger" type="submit">Excluir</button>
+                            </form>
+
+                            <form class="small-form" method="post" onsubmit="return confirm('<?= (int)$product['disponivel'] === 1 ? 'Tornar este produto indisponível e ocultá-lo do cardápio?' : 'Tornar este produto disponível e exibi-lo novamente no cardápio?' ?>');">
+                                <input type="hidden" name="csrf" value="<?= h(csrfToken()) ?>">
+                                <input type="hidden" name="action" value="set_product_availability">
+                                <input type="hidden" name="id" value="<?= (int)$product['id_produto'] ?>">
+                                <input type="hidden" name="disponivel" value="<?= (int)$product['disponivel'] === 1 ? 0 : 1 ?>">
+                                <?php if ((int)$product['disponivel'] === 1): ?>
+                                    <button class="secondary" type="submit">Tornar indisponível</button>
+                                <?php else: ?>
+                                    <button type="submit">Tornar disponível</button>
+                                <?php endif; ?>
                             </form>
                         </div></td>
                     </tr>
                 <?php endforeach; ?>
                 </tbody></table></div><?php endif; ?>
-                <p class="hint">Os produtos desta lista são os mesmos utilizados automaticamente pelo Cardapio_iFood.php.</p>
+                <p class="hint">Use Editar para alterar o cadastro. Excluir remove permanentemente apenas produtos sem pedidos ou receitas vinculados. Tornar disponível/indisponível controla se o produto aparece no cardápio, sem apagar o histórico.</p>
             </div>
         </div>
     </section>

@@ -19,10 +19,11 @@ $erro = '';
 $mensagem = $_SESSION['mensagem_carrinho'] ?? '';
 unset($_SESSION['mensagem_carrinho']);
 
-// Busca os produtos cadastrados.
+// Busca somente os produtos que continuam disponíveis para venda.
 $stmt = $pdo->query(
     "SELECT id_produto, nome, preco, imagem_url
      FROM produto
+     WHERE disponivel = 1
      ORDER BY nome ASC"
 );
 $produtos = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -30,6 +31,19 @@ $produtos = $stmt->fetchAll(PDO::FETCH_ASSOC);
 $produtosPorId = [];
 foreach ($produtos as $produto) {
     $produtosPorId[(int)$produto['id_produto']] = $produto;
+}
+
+// Remove do carrinho itens desativados enquanto o cliente estava com a página aberta.
+$itensIndisponiveis = [];
+foreach ($_SESSION['carrinho'] as $idCarrinho => $quantidadeCarrinho) {
+    $idCarrinho = (int)$idCarrinho;
+    if (!isset($produtosPorId[$idCarrinho])) {
+        unset($_SESSION['carrinho'][$idCarrinho]);
+        $itensIndisponiveis[] = $idCarrinho;
+    }
+}
+if (!empty($itensIndisponiveis)) {
+    $mensagem = 'Um ou mais produtos do seu carrinho ficaram indisponíveis e foram removidos.';
 }
 
 // Busca as descrições das receitas vinculadas aos produtos.
@@ -53,6 +67,7 @@ $stmtMaisVendidos = $pdo->query(
             SUM(ip.quantidade) AS total_vendido
      FROM itens_pedido ip
      INNER JOIN produto p ON p.id_produto = ip.id_produto
+     WHERE p.disponivel = 1
      GROUP BY p.id_produto, p.nome, p.preco, p.imagem_url
      ORDER BY total_vendido DESC, p.nome ASC
      LIMIT 8"
@@ -274,7 +289,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $consulta = $pdo->prepare(
                                 "SELECT id_produto, nome, preco
                                  FROM produto
-                                 WHERE id_produto = ?"
+                                 WHERE id_produto = ?
+                                   AND disponivel = 1
+                                 FOR UPDATE"
                             );
                             $consulta->execute([$id]);
                             $produto = $consulta->fetch(PDO::FETCH_ASSOC);
@@ -415,10 +432,10 @@ if (
 
     foreach ($pedidosAnteriores as &$pedidoHistorico) {
         $consultaProdutosAntigos = $pdo->prepare(
-            "SELECT p.nome, ip.quantidade, ip.preco_unitario,
-                    ip.subtotal
+            "SELECT p.nome, p.disponivel, ip.quantidade,
+                    ip.preco_unitario, ip.subtotal
              FROM itens_pedido ip
-             INNER JOIN produto p
+             LEFT JOIN produto p
                 ON p.id_produto = ip.id_produto
              WHERE ip.id_pedidos = ?"
         );
@@ -434,7 +451,7 @@ if (
             !empty($pedidoHistorico['id_produto'])
         ) {
             $consultaProdutoAntigo = $pdo->prepare(
-                "SELECT nome, preco
+                "SELECT nome, preco, disponivel
                  FROM produto
                  WHERE id_produto = ?"
             );
@@ -452,6 +469,7 @@ if (
                 $pedidoHistorico['itens'][] = [
                     'nome' => $produtoAntigo['nome'],
                     'quantidade' => $quantidadeAntiga,
+                    'disponivel' => $produtoAntigo['disponivel'],
                     'preco_unitario' => $produtoAntigo['preco'],
                     'subtotal' => (float)$produtoAntigo['preco'] * $quantidadeAntiga
                 ];
@@ -814,6 +832,11 @@ button:hover {
     font-weight: bold;
 }
 
+.produto-indisponivel {
+    color: #a65c69;
+    font-size: 13px;
+}
+
 @media(max-width: 700px) {
     .item-carrinho {
         grid-template-columns: minmax(0, 1fr) 90px;
@@ -869,7 +892,7 @@ button:hover {
     <?php if (empty($produtos)): ?>
 
         <div class="aviso">
-            Ainda não há produtos cadastrados. Volte mais tarde!
+            No momento, não há produtos disponíveis. Volte mais tarde!
         </div>
 
     <?php else: ?>
@@ -1193,8 +1216,11 @@ button:hover {
                             <ul>
                                 <?php foreach ($pedido['itens'] as $item): ?>
                                     <li>
-                                        <?= h($item['nome']) ?>
+                                        <?= h($item['nome'] ?? 'Produto não identificado') ?>
                                         — <?= (int)$item['quantidade'] ?> unidade(s)
+                                        <?php if (isset($item['disponivel']) && (int)$item['disponivel'] === 0): ?>
+                                            <strong class="produto-indisponivel"> — Produto não disponível</strong>
+                                        <?php endif; ?>
                                     </li>
                                 <?php endforeach; ?>
                             </ul>

@@ -1,4 +1,3 @@
-
 <?php
 session_start();
 require_once "./config/database.php";
@@ -7,13 +6,27 @@ function protegerCardapio($valor) {
     return htmlspecialchars((string)$valor, ENT_QUOTES, 'UTF-8');
 }
 
-// Busca os produtos cadastrados pelo gestor.
+// Busca somente os produtos disponíveis para venda.
 $stmt = $pdo->query(
     "SELECT id_produto, nome, preco, imagem_url
      FROM produto
+     WHERE disponivel = 1
      ORDER BY nome ASC"
 );
 $produtos = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// Busca os produtos mais vendidos que ainda estão disponíveis.
+$stmtMaisVendidos = $pdo->query(
+    "SELECT p.id_produto, p.nome, p.preco, p.imagem_url,
+            SUM(ip.quantidade) AS total_vendido
+     FROM itens_pedido ip
+     INNER JOIN produto p ON p.id_produto = ip.id_produto
+     WHERE p.disponivel = 1
+     GROUP BY p.id_produto, p.nome, p.preco, p.imagem_url
+     ORDER BY total_vendido DESC, p.nome ASC
+     LIMIT 8"
+);
+$produtosMaisVendidos = $stmtMaisVendidos->fetchAll(PDO::FETCH_ASSOC);
 
 // Busca as receitas vinculadas aos produtos.
 $stmtReceitas = $pdo->query(
@@ -92,105 +105,108 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' &&
                 'Confira o produto, a quantidade e o pagamento.';
         } else {
 
-            // Consulta o produto diretamente no banco.
-            $consulta = $pdo->prepare(
-                "SELECT id_produto, nome, preco
-                 FROM produto
-                 WHERE id_produto = :id"
-            );
+            try {
+                $pdo->beginTransaction();
 
-            $consulta->execute([
-                ':id' => $idProduto
-            ]);
+                // Confere novamente se o produto continua disponível.
+                // FOR UPDATE evita que ele seja desativado durante a compra.
+                $consulta = $pdo->prepare(
+                    "SELECT id_produto, nome, preco
+                     FROM produto
+                     WHERE id_produto = :id
+                       AND disponivel = 1
+                     FOR UPDATE"
+                );
 
-            $produtoSelecionado = $consulta->fetch(PDO::FETCH_ASSOC);
+                $consulta->execute([
+                    ':id' => $idProduto
+                ]);
 
-            if (!$produtoSelecionado) {
-                $erroPedido = 'Produto não encontrado.';
-            } else {
+                $produtoSelecionado = $consulta->fetch(PDO::FETCH_ASSOC);
+
+                if (!$produtoSelecionado) {
+                    throw new Exception('Este produto não está mais disponível.');
+                }
 
                 $valorTotal =
                     (float)$produtoSelecionado['preco'] * $quantidade;
 
-                try {
-                    $pdo->beginTransaction();
+                // Registra o pedido.
+                $insertPedido = $pdo->prepare(
+                    "INSERT INTO PEDIDOS
+                    (
+                        id_clientes,
+                        id_produto,
+                        data,
+                        valor_total,
+                        status,
+                        quantidade_produto
+                    )
+                    VALUES
+                    (
+                        :cliente,
+                        :produto,
+                        CURDATE(),
+                        :total,
+                        'Pendente',
+                        :quantidade
+                    )"
+                );
 
-                    // Registra o pedido.
-                    $insertPedido = $pdo->prepare(
-                        "INSERT INTO PEDIDOS
-                        (
-                            id_clientes,
-                            id_produto,
-                            data,
-                            valor_total,
-                            status,
-                            quantidade_produto
-                        )
-                        VALUES
-                        (
-                            :cliente,
-                            :produto,
-                            CURDATE(),
-                            :total,
-                            'Pendente',
-                            :quantidade
-                        )"
-                    );
+                $insertPedido->execute([
+                    ':cliente' => $_SESSION['id'],
+                    ':produto' => $idProduto,
+                    ':total' => number_format(
+                        $valorTotal,
+                        2,
+                        '.',
+                        ''
+                    ),
+                    ':quantidade' => $quantidade
+                ]);
 
-                    $insertPedido->execute([
-                        ':cliente' => $_SESSION['id'],
-                        ':produto' => $idProduto,
-                        ':total' => number_format(
-                            $valorTotal,
-                            2,
-                            '.',
-                            ''
-                        ),
-                        ':quantidade' => $quantidade
-                    ]);
+                $idPedido = (int)$pdo->lastInsertId();
 
-                    $idPedido = (int)$pdo->lastInsertId();
+                // Registra a forma de pagamento.
+                $insertPagamento = $pdo->prepare(
+                    "INSERT INTO pagamento
+                    (
+                        id_pedidos,
+                        forma_de_pagamento,
+                        data,
+                        codigo_pagamento
+                    )
+                    VALUES
+                    (
+                        :pedido,
+                        :forma,
+                        CURDATE(),
+                        :codigo
+                    )"
+                );
 
-                    // Registra a forma de pagamento.
-                    $insertPagamento = $pdo->prepare(
-                        "INSERT INTO pagamento
-                        (
-                            id_pedidos,
-                            forma_de_pagamento,
-                            data,
-                            codigo_pagamento
-                        )
-                        VALUES
-                        (
-                            :pedido,
-                            :forma,
-                            CURDATE(),
-                            :codigo
-                        )"
-                    );
+                $insertPagamento->execute([
+                    ':pedido' => $idPedido,
+                    ':forma' => $formas[$forma],
+                    ':codigo' => random_int(100000, 999999)
+                ]);
 
-                    $insertPagamento->execute([
-                        ':pedido' => $idPedido,
-                        ':forma' => $formas[$forma],
-                        ':codigo' => random_int(100000, 999999)
-                    ]);
+                $pdo->commit();
 
-                    $pdo->commit();
+                header("Location: meus_pedidos.php?sucesso=1");
+                exit;
 
-                    header("Location: meus_pedidos.php?sucesso=1");
-                    exit;
+            } catch (Throwable $e) {
 
-                } catch (Throwable $e) {
-
-                    if ($pdo->inTransaction()) {
-                        $pdo->rollBack();
-                    }
-
-                    error_log($e->getMessage());
-
-                    $erroPedido =
-                        'Não foi possível registrar o pedido.';
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
                 }
+
+                error_log($e->getMessage());
+
+                $erroPedido = $e instanceof Exception
+                    ? $e->getMessage()
+                    : 'Não foi possível registrar o pedido.';
             }
         }
     }
@@ -316,11 +332,89 @@ body {
     color: #98777d;
 }
 
+/* Produtos mais vendidos */
+.secao-mais-vendidos {
+    margin-bottom: 34px;
+}
+
 .cardapio-secao-titulo {
     margin: 28px 0 14px;
     color: var(--marrom-escuro);
     font-size: 22px;
     font-weight: normal;
+}
+
+.mais-vendidos-subtitulo {
+    margin: -7px 0 15px;
+    color: #98777d;
+}
+
+.carrossel-mais-vendidos {
+    display: flex;
+    gap: 16px;
+    overflow-x: auto;
+    padding: 4px 2px 16px;
+    scroll-snap-type: x mandatory;
+    scroll-behavior: smooth;
+    -webkit-overflow-scrolling: touch;
+}
+
+.card-mais-vendido {
+    flex: 0 0 220px;
+    scroll-snap-align: start;
+    overflow: hidden;
+    padding: 12px;
+    box-sizing: border-box;
+    background: var(--branco);
+    border: 1px solid var(--borda);
+    border-radius: 12px;
+    box-shadow: 0 3px 12px rgba(118,84,90,.07);
+}
+
+.card-mais-vendido img,
+.card-mais-vendido .mais-vendido-sem-imagem {
+    display: block;
+    width: 100%;
+    height: 145px;
+    object-fit: cover;
+    border-radius: 8px;
+    background: var(--rosa-claro);
+}
+
+.mais-vendido-sem-imagem {
+    display: grid;
+    place-items: center;
+    color: #98777d;
+}
+
+.card-mais-vendido h3 {
+    margin: 11px 0 7px;
+    color: var(--marrom-escuro);
+    font-size: 18px;
+    font-weight: normal;
+}
+
+.card-mais-vendido .produto-preco {
+    margin: 0;
+}
+
+.mais-vendido-total {
+    margin: 5px 0 10px;
+    color: #98777d;
+    font-size: 13px;
+}
+
+.card-mais-vendido .produto-escolher {
+    width: 100%;
+}
+
+.carrossel-mais-vendidos::-webkit-scrollbar {
+    height: 8px;
+}
+
+.carrossel-mais-vendidos::-webkit-scrollbar-thumb {
+    background: #d9b9c1;
+    border-radius: 10px;
 }
 
 .produtos-lista {
@@ -400,7 +494,8 @@ body {
     cursor: pointer;
 }
 
-.produto-escolher:hover {
+.produto-escolher:hover,
+.produto-escolher.selecionado {
     background: var(--marrom);
     color: white;
 }
@@ -440,6 +535,7 @@ body {
     background: white;
     color: var(--marrom-escuro);
     font: 15px Georgia, serif;
+    box-sizing: border-box;
 }
 
 .cardapio-formulario input:focus,
@@ -487,28 +583,7 @@ body {
     color: #896a70;
 }
 
-@media(max-width:560px) {
-    .produto-card {
-        gap: 10px;
-        flex-wrap: wrap;
-    }
-}
-    .produto-card img,
-    .produto-sem-imagem {
-        flex-basis: 85px;
-        width: 85px;
-        height: 85px;
-    }
-
-    .produto-escolher {
-        margin-left: auto;
-    }
-
-    .cardapio-formulario {
-        padding: 20px 16px;
-    }
-
-    .botoes-acesso {
+.botoes-acesso {
     display: flex;
     justify-content: flex-start;
     flex-wrap: wrap;
@@ -552,6 +627,27 @@ body {
     color: white;
 }
 
+@media(max-width:560px) {
+    .produto-card {
+        gap: 10px;
+        flex-wrap: wrap;
+    }
+
+    .produto-card img,
+    .produto-sem-imagem {
+        flex-basis: 85px;
+        width: 85px;
+        height: 85px;
+    }
+
+    .produto-escolher {
+        margin-left: auto;
+    }
+
+    .cardapio-formulario {
+        padding: 20px 16px;
+    }
+}
 </style>
 
 <!-- APRESENTAÇÃO -->
@@ -606,10 +702,63 @@ body {
     <?php if (empty($produtos)): ?>
 
         <div class="cardapio-aviso">
-            Ainda não há produtos cadastrados.
+            Ainda não há produtos disponíveis.
         </div>
 
     <?php else: ?>
+
+        <?php if (!empty($produtosMaisVendidos)): ?>
+            <section class="secao-mais-vendidos" aria-label="Produtos mais vendidos">
+                <h2 class="cardapio-secao-titulo">Mais vendidos</h2>
+                <p class="mais-vendidos-subtitulo">
+                    Os queridinhos dos nossos clientes!
+                </p>
+
+                <div class="carrossel-mais-vendidos">
+                    <?php foreach ($produtosMaisVendidos as $produtoDestaque): ?>
+                        <article class="card-mais-vendido">
+
+                            <?php if (!empty($produtoDestaque['imagem_url'])): ?>
+                                <img
+                                    src="<?= protegerCardapio($produtoDestaque['imagem_url']) ?>"
+                                    alt="<?= protegerCardapio($produtoDestaque['nome']) ?>"
+                                    loading="lazy"
+                                >
+                            <?php else: ?>
+                                <div class="mais-vendido-sem-imagem">
+                                    Sem imagem
+                                </div>
+                            <?php endif; ?>
+
+                            <h3><?= protegerCardapio($produtoDestaque['nome']) ?></h3>
+
+                            <p class="produto-preco">
+                                R$ <?= number_format(
+                                    (float)$produtoDestaque['preco'],
+                                    2,
+                                    ',',
+                                    '.'
+                                ) ?>
+                            </p>
+
+                            <p class="mais-vendido-total">
+                                <?= (int)$produtoDestaque['total_vendido'] ?>
+                                unidade(s) vendida(s)
+                            </p>
+
+                            <button
+                                type="button"
+                                class="produto-escolher"
+                                data-id="<?= (int)$produtoDestaque['id_produto'] ?>"
+                            >
+                                Escolher
+                            </button>
+
+                        </article>
+                    <?php endforeach; ?>
+                </div>
+            </section>
+        <?php endif; ?>
 
         <h2 class="cardapio-secao-titulo">Nossos produtos</h2>
 
@@ -712,14 +861,14 @@ body {
                 </p>
 
                 <div class="botoes-acesso">
-    <a href="login.php" class="botao-entrar">
-        Entrar
-    </a>
+                    <a href="login.php" class="botao-entrar">
+                        Entrar
+                    </a>
 
-    <a href="cadastro.php" class="botao-cadastrar">
-        Cadastrar
-    </a>
-</div>
+                    <a href="cadastro.php" class="botao-cadastrar">
+                        Cadastrar
+                    </a>
+                </div>
 
             </section>
 
