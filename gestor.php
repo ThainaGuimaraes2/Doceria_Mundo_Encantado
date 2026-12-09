@@ -140,31 +140,89 @@ function removeEmployeePhoto(?string $photo): void {
 }
 
 
-const PRODUCT_UPLOAD_DIR = __DIR__ . '/uploads/produtos/';
+const PRODUCT_UPLOAD_DIR = __DIR__ . DIRECTORY_SEPARATOR . 'uploads' . DIRECTORY_SEPARATOR . 'produtos' . DIRECTORY_SEPARATOR;
 const PRODUCT_UPLOAD_URL = 'uploads/produtos/';
 
 function saveProductImage(?string $oldImage = null): ?string {
-    if (!isset($_FILES['imagem_produto']) || $_FILES['imagem_produto']['error'] === UPLOAD_ERR_NO_FILE) {
+    // Se nenhuma imagem nova foi enviada, mantém a imagem atual.
+    if (!isset($_FILES['imagem_produto']) ||
+        $_FILES['imagem_produto']['error'] === UPLOAD_ERR_NO_FILE) {
         return $oldImage;
     }
+
     $file = $_FILES['imagem_produto'];
-    if ($file['error'] !== UPLOAD_ERR_OK) throw new RuntimeException('Não foi possível enviar a imagem do produto.');
-    if ($file['size'] > 5 * 1024 * 1024) throw new RuntimeException('A imagem do produto deve ter no máximo 5 MB.');
+
+    // Identifica erros ocorridos durante o upload.
+    if ($file['error'] !== UPLOAD_ERR_OK) {
+        $errors = [
+            UPLOAD_ERR_INI_SIZE => 'A imagem ultrapassa o limite permitido pelo PHP. Verifique upload_max_filesize.',
+            UPLOAD_ERR_FORM_SIZE => 'A imagem ultrapassa o tamanho permitido pelo formulário.',
+            UPLOAD_ERR_PARTIAL => 'O envio da imagem foi incompleto. Tente novamente.',
+            UPLOAD_ERR_NO_TMP_DIR => 'A pasta temporária de upload do PHP não foi encontrada.',
+            UPLOAD_ERR_CANT_WRITE => 'O PHP não conseguiu gravar o arquivo enviado.',
+            UPLOAD_ERR_EXTENSION => 'Uma extensão do PHP bloqueou o envio da imagem.'
+        ];
+
+        throw new RuntimeException(
+            $errors[$file['error']] ?? 'Ocorreu um erro desconhecido ao enviar a imagem.'
+        );
+    }
+
+    if (!is_uploaded_file($file['tmp_name'])) {
+        throw new RuntimeException('O arquivo enviado não foi reconhecido como um upload válido.');
+    }
+
+    if ($file['size'] <= 0 || $file['size'] > 5 * 1024 * 1024) {
+        throw new RuntimeException('A imagem deve ter até 5 MB.');
+    }
+
+    // Valida o tipo real do arquivo, não apenas sua extensão.
     $finfo = new finfo(FILEINFO_MIME_TYPE);
     $mime = $finfo->file($file['tmp_name']);
-    $allowed = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp'];
-    if (!isset($allowed[$mime])) throw new RuntimeException('Formato inválido. Use JPG, PNG ou WEBP.');
-    if (!is_dir(PRODUCT_UPLOAD_DIR) && !mkdir(PRODUCT_UPLOAD_DIR, 0755, true) && !is_dir(PRODUCT_UPLOAD_DIR)) {
-        throw new RuntimeException('Não foi possível criar a pasta de imagens dos produtos.');
+
+    $allowed = [
+        'image/jpeg' => 'jpg',
+        'image/png' => 'png',
+        'image/webp' => 'webp'
+    ];
+
+    if (!isset($allowed[$mime])) {
+        throw new RuntimeException('Formato inválido. Envie uma imagem JPG, PNG ou WEBP.');
     }
+
+    // Cria uploads/produtos caso a pasta ainda não exista.
+    if (!is_dir(PRODUCT_UPLOAD_DIR)) {
+        if (!mkdir(PRODUCT_UPLOAD_DIR, 0777, true) && !is_dir(PRODUCT_UPLOAD_DIR)) {
+            throw new RuntimeException(
+                'Não foi possível criar a pasta uploads/produtos. Verifique as permissões da pasta do projeto.'
+            );
+        }
+    }
+
+    if (!is_writable(PRODUCT_UPLOAD_DIR)) {
+        throw new RuntimeException(
+            'A pasta uploads/produtos não permite gravação. Verifique as permissões no Windows/XAMPP.'
+        );
+    }
+
+    // Nome aleatório para evitar colisões e nomes de arquivo enviados pelo usuário.
     $filename = bin2hex(random_bytes(16)) . '.' . $allowed[$mime];
-    if (!move_uploaded_file($file['tmp_name'], PRODUCT_UPLOAD_DIR . $filename)) {
-        throw new RuntimeException('Falha ao salvar a imagem do produto.');
+    $destination = PRODUCT_UPLOAD_DIR . $filename;
+
+    if (!move_uploaded_file($file['tmp_name'], $destination)) {
+        $lastError = error_get_last();
+        $detail = $lastError['message'] ?? 'motivo não informado pelo PHP';
+        throw new RuntimeException('Falha ao salvar a imagem do produto: ' . $detail);
     }
+
+    // Remove a imagem anterior somente depois que a nova foi salva.
     if ($oldImage && str_starts_with($oldImage, PRODUCT_UPLOAD_URL)) {
         $oldPath = PRODUCT_UPLOAD_DIR . basename($oldImage);
-        if (is_file($oldPath)) @unlink($oldPath);
+        if (is_file($oldPath)) {
+            @unlink($oldPath);
+        }
     }
+
     return PRODUCT_UPLOAD_URL . $filename;
 }
 
